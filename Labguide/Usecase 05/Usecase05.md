@@ -1,936 +1,1741 @@
-# Usecase 04-Building a Sales and Geography Data Warehouse for Contoso in Microsoft Fabric
+# Use Case 4 - Next-Generation Analytics with Fabric IQ, Data Agents, and Rayfin
 
 ## Introduction
 
-Contoso, a multinational retail company, is looking to modernize its data infrastructure to improve sales and geographical analysis. Currently, their sales and customer data is scattered across multiple systems, making it difficult for their business analysts and citizen developers to derive insights. The company plans to consolidate this data into a unified platform using Microsoft Fabric to enable cross-querying, sales analysis, and geographical reporting.
+Modern data platforms need a **business-centric semantic layer**: a shared model that describes the business in its own terms and works the same way across many data sources. The **Ontology (preview)** item in **Microsoft Fabric IQ** provides this layer. In an ontology, you define **entity types** (business concepts such as stores, products, and shipments), their **properties**, the **relationships** between them, and business **rules**, and then bind these definitions to real data in OneLake: lakehouse tables, eventhouse (streaming) tables, and Power BI semantic models.
 
-In this lab, you’ll assume the role of a data engineer at Contoso tasked with designing and implementing a data warehouse solution using Microsoft Fabric. You will start by setting up a Fabric workspace, creating a data warehouse, loading data from Azure Blob Storage, and performing analytical tasks to deliver insights to Contoso's decision-makers.
+Once the ontology is in place, people and AI agents can explore it as a **graph** and ask questions in **natural language** without knowing the underlying tables or joins.
 
-While many concepts in Microsoft Fabric may be familiar to data and analytics professionals, it can be challenging to apply those concepts in a new environment. This lab has been designed to walk step-by-step through an end-to-end scenario from data acquisition to data consumption to build a basic understanding of the Microsoft Fabric user experience, the various experiences and their integration points, and the Microsoft Fabric professional and citizen developer experiences.
+## Scenario
 
-### Objectives
+**Lakeshore Retail** is a fictional multi-region retailer that sells general merchandise, perishable goods, and frozen products (such as ice cream) through stores that are supplied by regional distribution centers.
 
-- Set up a Fabric workspace with trial enabled.
-- Establish a new Warehouse named WideWorldImporters in Microsoft
-  Fabric.
+Lakeshore Retail's data is spread across several systems:
 
-- Load data into the Warehouse_FabricXX workspace using a Data Factory
-  pipeline.
+- **Lakehouse tables** with locations (stores and distribution centers), products, suppliers, inventory positions, shipments, and refrigeration units.
 
-- Generate dimension_city and fact_sale tables within the data
-  warehouse.
+- **Streaming telemetry** from the refrigeration units in each store (temperature, humidity, door status) in an eventhouse.
 
-- Populate dimension_city and fact_sale tables with data from Azure Blob
-  Storage.
+- A **Power BI semantic model** with sales transactions and sales measures.
 
-- Create clones of dimension_city and fact_sale tables in the Warehouse.
-- Clone dimension_city and fact_sale tables into the dbo1 schema.
-- Develop a stored procedure to transform data and create
-  aggregate_sale_by_date_city table.
+The operations team needs to answer cross-domain questions quickly, for example:
 
-- Generate a query using the visual query builder to merge and aggregate
-  data.
+*Which high-priority stores in the West have frozen products below safety stock, a recent refrigeration-temperature exception, and on-shelf availability below target? For each store, show the next inbound shipment and its expected arrival.*
 
-- Use a notebook to query and analyze data from the dimension_customer
-  table.
+Answering this today means joining inventory, telemetry, location, and shipment data by hand. In this lab, you are a Lakeshore Retail data engineer. You build an ontology named **RetailSalesOntology** that connects all these sources in business terms, enrich it with descriptions and business rules, explore it as a graph, and use the **Ontology agent** to answer the scenario question in natural language.
 
-- Include WideWorldImporters and ShortcutExercise warehouses for
-  cross-querying.
+## Objectives
 
-- Execute a T-SQL query across WideWorldImporters and ShortcutExercise
-  warehouses.
+After completing this lab, you will be able to:
 
-- Enable Azure Maps visual integration in the Admin portal.
-- Generate column chart, map, and table visuals for Sales Analysis
-  report.
+- Prepare a Microsoft Fabric workspace with a lakehouse, an eventhouse, and a semantic model as data sources
 
-- Create a report using data from the WideWorldImporters dataset in the
-  OneLake data hub.
+- Create an **Ontology (preview)** item and define entity types, including inherited entity types
 
-- Remove the workspace and its associated items.
+- Bind entity types to static data in OneLake tables, time series data in an eventhouse, and a Power BI semantic model
 
+- Create relationship types that represent real business processes (for example, Store *operates* Refrigeration Unit)
 
-## Exercise 1: Create a Microsoft Fabric workspace
+- Enrich the ontology with entity, property, and relationship metadata and business rules
 
-### Task 1: Create a workspace
+- Explore and validate the ontology with canvas views, entity instances, the materialized graph, and path queries
 
-1. Open your browser, navigate to the address bar, and type or paste the following URL: +++https://app.fabric.microsoft.com/+++ then press the **Enter** button.
+- Ask questions in natural language with the **Ontology agent**
 
-    >[!Note] If you are directed to Microsoft Fabric Home page, then skip to step \#5.
+## Architecture
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image1.png)
+| **Component**                                 | **Role in the lab**                                                                              |
+|-----------------------------------------------|--------------------------------------------------------------------------------------------------|
+| Fabric workspace Fabric IQ Ontology\<number\> | Contains all the items for the lab                                                               |
+| Lakehouse IQ_Lakehouse                        | Static data: locations, products, suppliers, inventory positions, shipments, refrigeration units |
+| Eventhouse TelemetryDataEH (KQL database)     | Streaming data: RefrigerationTelemetry table                                                     |
+| Semantic model SalesReport                    | Sales transactions and measures (Gross Margin %, Net Sales)                                      |
+| Ontology RetailSalesOntology                  | Business entity types, relationships, metadata, and rules bound to the data                      |
+| Graph model                                   | Materialized graph of the ontology for exploration and path queries                              |
+| Ontology agent (preview)                      | Copilot that answers natural-language questions over the ontology                                |
 
-1. In the **Microsoft Fabric** window, enter your credentials, and click on the **Submit** button.
+## Target ontology
 
-    | Credential | Value |
-    |---|---|
-    | Username | +++@lab.CloudPortalCredential(User1).Username+++ |
-    | Password | +++@lab.CloudPortalCredential(User1).Password+++ |
+| **Entity type**         | **Inherits from** | **Data source**                                                       |
+|-------------------------|-------------------|-----------------------------------------------------------------------|
+| Location                |                   | IQ_Lakehouse \> dimlocations                                          |
+| Store                   | Location          | IQ_Lakehouse \> dimlocations                                          |
+| Distribution Center     | Location          | IQ_Lakehouse \> dimlocations                                          |
+| Product                 |                   | IQ_Lakehouse \> dimproducts                                           |
+| Frozen Product          | Product           | IQ_Lakehouse \> dimproducts                                           |
+| Perishable Product      | Product           | IQ_Lakehouse \> dimproducts                                           |
+| Inventory               |                   | IQ_Lakehouse \> fact_inventory_positions                              |
+| Supplier                |                   | IQ_Lakehouse \> dimsuppliers                                          |
+| Shipment                |                   | IQ_Lakehouse \> factshipments                                         |
+| Refrigeration Unit      |                   | IQ_Lakehouse \> dim_refrigeration_units                               |
+| Refrigeration Telemetry |                   | TelemetryDataEH \> RefrigerationTelemetry                             |
+| Sale                    |                   | SalesReport semantic model \> Sales (created with the Ontology agent) |
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image2.png)
+## Prerequisites
 
-1. Then, In the **Microsoft** window enter the password and click on the **Sign in** button.
+- A workspace on a **Microsoft Fabric-enabled capacity**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image3.png)
+- A Fabric administrator has enabled the tenant settings for **Ontology (preview)** items, Fabric items, and Copilot / Azure OpenAI features (required for the Ontology agent).
 
-1. In **Stay signed in?** window, click on the **Yes** button.
+- The lab files in **C:\LabFiles\Lab1** on the lab VM: six CSV files with the static data, **refrigeration_telemetry.csv**, and **SalesReport.pbix**.
 
-1. If PowerBI opens by default , please folllow the below steps , other wise skip this step
+**Note:** Ontology, the Ontology agent, and graph in Microsoft Fabric are in **preview**. Screens and labels may change slightly. AI-generated answers may be incorrect; always check important answers against the source data.
 
-    - Click on PowerBI
+# Exercise 1: Set up the environment
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image4.png)
+In this exercise, you prepare the three data sources for the ontology: a lakehouse with static data, an eventhouse with streaming data, and a Power BI semantic model with sales data.
 
-    - Select Fabric from the option
+## Task 1: Create a Fabric workspace
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image5.png)
+1.  Open your browser, go to +++https://app.fabric.microsoft.com/+++, and sign in with your credentials.
 
+|          |                                                  |
+|----------|--------------------------------------------------|
+| Username | +++@lab.CloudPortalCredential(User1).Username+++ |
+| Password | +++@lab.CloudPortalCredential(User1).Password+++ |
 
-1. Fabric home page, select **+New workspace** tile.
+2.  On the Fabric home page, select **+ New workspace**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image6.png)
+    ![](./media/image1.png)
 
-1. In the **Create a workspace tab, enter** the following details and click on the **Apply** button.
+3.  In the **Create a workspace** pane, enter the following details:
 
-    | Field | Value |
-    |---|---|
-    | Name | +++Warehouse_Fabric@lab.LabInstance.Id+++ |
-    | Description | +++This workspace contains all the artifacts for the data warehouse+++ |
-    | Advanced Under License mode | Fabric |
-    | Default storage format | Small dataset storage format |
+    - **Name**: +++Fabric IQ Ontology@lab.LabInstance.Id+++ (the name must be unique)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image7.png)
+    - Expand **Advanced**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image8.png)
+    ![](./media/image2.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image9.png)
+4.  Under **License mode**, select **Fabric**, and then select **Apply**.
 
-1. Wait for the deployment to complete. It takes 1-2 minutes to complete. When your new workspace opens, it should be empty.
+    ![](./media/image3.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image10.png)
+5.  The new workspace opens.
 
+    ![](./media/image4.png)
 
-### Task 2: Create a Warehouse in Microsoft Fabric
+## Task 2: Create a lakehouse
 
-1. In the **Fabric** page, select **+ New item** to create a lakehouse and select **Warehouse**
+1.  In the workspace, select **+ New item**.
 
-    ![A screenshot of a computer Description automatically generated](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image11.png)
+    ![](./media/image5.png)
 
-1. On the **New warehouse** dialog, enter +++WideWorldImporters+++ and click on the **Create** button.
+2.  Filter by and select **Lakehouse**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image12.png)
+    ![](./media/image6.png)
 
-1. When provisioning is complete, the **WideWorldImporters** warehouse landing page appears.
+3.  In the **New Lakehouse** dialog, enter +++IQ_Lakehouse+++ in the **Name** box, clear the **Lakehouse schemas** checkbox, and then select **Create**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image13.png)
+    ![](./media/image7.png)
 
+    **Note:** The Microsoft Learn tutorial keeps **Lakehouse schemas** selected, in which case the tables are created in the **dbo** schema. The rest of this lab works either way.
 
-## Exercise 2: Ingest data into a Warehouse in Microsoft Fabric
+4.  The lakehouse opens. Wait for the notification **Successfully created SQL analytics endpoint**.
 
-### Task 1: Ingest data into a Warehouse
+    ![](./media/image8.png)
 
-1. From the **WideWorldImporters** warehouse landing page, select **Warehouse_FabricXX** in the left-sided navigation menu to return to the workspace item list.
+    ![](./media/image9.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image14.png)
+## Task 3: Load the static data into lakehouse tables
 
-1. In the **Warehouse_FabricXX** page, select +**New item**. Then, click **Copy job** to view the full list of available items under Get data.
+1.  On the **IQ_Lakehouse** page, under **Get data in your lakehouse**, select **Upload files**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image15.png)
+    ![](./media/image10.png)
 
-1. In the **New copy job** window, in the **Name** box, enter +++Load Customer Data+++. Select **Create**
+2.  In the **Upload files** pane, select the folder icon.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image16.png)
+    ![](./media/image11.png)
 
-1. Provisioning is complete when the **Copy job** page opens.
+3.  Browse to **C:\LabFiles\Lab1**, select the six CSV files **dim_refrigeration_units**, **dimlocations**, **dimproducts**, **dimsuppliers**, **fact_inventory_positions**, and **factshipments**, and then select **Open**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image17.png)
+    ![](./media/image12.png)
 
-1. On the first page of the **Copy job** window, select **Sample data** from the menu bar on this page. For this tutorial, we use the **Retail Data Model from Wide World Importers** sample. Select this option to navigate to the next page
+    **Important:** Don't upload **refrigeration_telemetry.csv** or **SalesReport.pbix**. You load them into the eventhouse and the workspace later in this exercise.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image18.png)
+4.  Select **Upload**.
 
-1. The data preview of the sample data loads. In the **Choose data** page, you can preview the selected dataset. After you review the data, select **Next**.
+    ![](./media/image13.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image19.png)
+5.  Verify that all six files are uploaded, and then close the **Upload files** pane by selecting **X**.
 
-1. The Choose data destination page allows you to configure the type of item. In the OneLake catalog, select your **Wide World Importers** warehouse, and select **Next.**
+    ![](./media/image14.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image20.png)
+6.  In the **Explorer**, select **Files** and verify that the six files are listed. Select **Refresh** if needed.
 
-1. The **Choose copy job mode** page select **Full copy** and select **Next**.
+    ![](./media/image15.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image21.png)
+7.  Hover over **dim_refrigeration_units.csv**, select **...**, and then select **Load to Tables \> New table**.
 
-1. Enter the following destination tables, and then select **Next**.
+    ![](./media/image16.png)
 
-    - dbo.dimension_city
-    - dbo.dimension_customer
-    - dbo.dimension_date
-    - dbo.dimension_employee
-    - dbo.dimension_stock_item
-    - dbo.fact_sale
+    ![](./media/image17.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image22.png)
+8.  In the **Load file to new table** dialog, keep the default table name and settings, and then select **Load**.
 
+    ![](./media/image18.png)
 
-1. On the **Review + save** page, review the **Source** and **Destination**.
+9.  Verify that the **dim_refrigeration_units** table appears under **Tables**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image23.png)
+    ![](./media/image19.png)
 
-1. Use the **Results** tab to monitor the execution of the Copy job.
+    **Note:** You may need to select **Refresh** more than once to see the table and preview its data.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image24.png)
+10. Repeat steps 7-9 for each of the remaining five files. For example, for **dimlocations.csv**, select **... \> Load to Tables \> New table**, and then select **Load**.
 
-1. When complete, the **Copy job** will deliver a **Succeeded** notification and status. You'll now see six new tables from the Wide World Importers dataset in your warehouse.
+    ![](./media/image20.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image25.png)
+    ![](./media/image21.png)
 
-1. On **Load Customer Data** page, click on **Warehouse_FabricXX** workspace in the left-sided navigation bar and select **WideWorldImporters** Warehouse.
+11. When you're done, the lakehouse has six tables: **dim_refrigeration_units**, **dimlocations**, **dimproducts**, **dimsuppliers**, **fact_inventory_positions**, and **factshipments**. The default table names are the file names in lowercase.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image26.png)
+    ![](./media/image22.png)
 
-1. In the **WideWorldImporters** warehouse, expand **Schemas \> dbo \> Tables** and verify that the tables (**dimension_city**, **dimension_customer**, **dimension_date**, **dimension_employee**, **dimension_stock_item**, and **fact_sale**) have been created successfully.
+12. In the left navigation bar, select your workspace **Fabric IQ Ontology\<number\>**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image27.png)
+    ![](./media/image23.png)
 
+## Task 4: Load the streaming data into an eventhouse
 
-## Exercise 3: **Clone a table with T-SQL in a Warehouse**
+1.  In the workspace, select **+ New item**, and then select **Eventhouse**.
 
-### Task 1: **Clone a table within the same schema**
+    ![](./media/image24.png)
 
-1. On the **WideWorldImporters** page, go to the **Home** tab, select **SQL** from the drop down, and click on **New SQL query**.
+2.  Enter +++TelemetryDataEH+++ as the **Eventhouse name**, and then select **Create**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image28.png)
+    ![](./media/image25.png)
 
-1. In the query editor, paste the following code. The code creates a clone of the dimension_city table and the fact_sale table.
+3.  The eventhouse opens when it's ready. A KQL database with the same name is created automatically.
 
+    ![](./media/image26.png)
+
+4.  Under **KQL databases**, select **TelemetryDataEH** to open the database.
+
+    ![](./media/image27.png)
+
+    ![](./media/image28.png)
+
+5.  On the ribbon, select **Get data \> Local file**.
+
+    ![](./media/image29.png)
+
+6.  Under **Select or create a destination table**, select **+ New table**.
+
+    ![](./media/image30.png)
+
+7.  Enter +++RefrigerationTelemetry+++ as the table name, select the check mark, and then select **Browse for files**.
+
+    ![](./media/image31.png)
+
+    ![](./media/image32.png)
+
+8.  Browse to **C:\LabFiles\Lab1**, select **refrigeration_telemetry.csv**, and then select **Open**.
+
+    ![](./media/image33.png)
+
+9.  Select **Next**.
+
+    ![](./media/image34.png)
+
+10. On the **Inspect the data** page, review the columns (**TelemetryId**, **UnitId**, **Timestamp**, **TemperatureC**, and more), and then select **Finish**.
+
+    ![](./media/image35.png)
+
+11. Wait until the ingestion shows **1 blobs: 1 succeeded, 0 failed**, and then select **Close**.
+
+    ![](./media/image36.png)
+
+12. Verify that the KQL database shows the **RefrigerationTelemetry** table.
+
+    ![](./media/image37.png)
+
+13. In the left navigation bar, select your workspace.
+
+    ![](./media/image38.png)
+
+## Task 5: Upload the semantic model
+
+1.  In the workspace, select **Import \> Report, Paginated Report or Workbook \> From this computer**.
+
+    ![](./media/image39.png)
+
+2.  Browse to **C:\LabFiles\Lab1**, select **SalesReport.pbix**, and then select **Open**.
+
+    ![](./media/image40.png)
+
+3.  Verify that the **SalesReport** report and a **SalesReport** semantic model with the same name appear in the workspace.
+
+    ![](./media/image41.png)
+
+# Exercise 2: Build the ontology
+
+In this exercise, you create the ontology item and its **entity types**. An entity type represents a type of business object. You create its **properties** by binding them to columns in a data source. You also use **inheritance**: a child entity type (for example, *Store*) inherits all the properties of its parent (*Location*).
+
+## Task 1: Create the ontology item
+
+1.  In the workspace, select **+ New item**. Search for and select **Ontology (preview)**.
+
+    ![](./media/image42.png)
+
+2.  In the **New Ontology** dialog, enter +++RetailSalesOntology+++ as the **Name**, keep your workspace as the **Location**, and then select **Create**.
+
+    ![](./media/image43.png)
+
+    **Tip:** Ontology names must begin with a letter and can contain only letters, numbers, and underscores. Don't use spaces or dashes.
+
+    **Important:** If Fabric can't create the ontology item, ask your administrator to verify that the required tenant settings are enabled.
+
+3.  The ontology opens on the configuration canvas.
+
+    ![](./media/image44.png)
+
+## Task 2: Create the Location entity type
+
+1.  On the ribbon, select **+ Add entity type**.
+
+    ![](./media/image45.png)
+
+2.  Enter +++Location+++ as the **Entity type name**, and then select **Add Entity Type**.
+
+    ![](./media/image46.png)
+
+3.  The **Location** entity type is added to the canvas and to the **Explorer**.
+
+    ![](./media/image47.png)
+
+4.  On the canvas, select **...** next to **Location**, and then select **Bind data**.
+
+    ![](./media/image48.png)
+
+5.  Under **Add a data source**, select **Add**.
+
+    ![](./media/image49.png)
+
+6.  In the **OneLake catalog**, expand **IQ_Lakehouse**, select the **dimlocations** table, and then select **Select table**.
+
+    ![](./media/image50.png)
+
+7.  Review the source. **dimlocations** is set as the **Primary source**.
+
+    ![](./media/image51.png)
+
+8.  Select **Entity type properties**.
+
+    ![](./media/image52.png)
+
+9.  The columns of the **dimlocations** table are populated as proposed properties (**LocationId**, **LocationType**, **Name**, **Region**, **City**, and more). Without making any changes, select **Create**.
+
+    ![](./media/image53.png)
+
+10. When **Entity type updated successfully** appears, select **Cancel** to close the binding page.
+
+    ![](./media/image54.png)
+
+11. The **Configure** page of the entity type opens, showing its properties and their data source.
+
+    ![](./media/image55.png)
+
+## Task 3: Create the Store entity type (inherits from Location)
+
+1.  Select **Home** to return to the configuration canvas.
+
+    ![](./media/image56.png)
+
+2.  On the ribbon, select **+ Add entity type**.
+
+    ![](./media/image57.png)
+
+3.  Enter +++Store+++ as the **Entity type name**. Expand **Additional configuration**, set **Choose entity to inherit from (optional)** to **Location**, and then select **Add Entity Type**.
+
+    ![](./media/image58.png)
+
+4.  The **Store** entity type appears on the canvas.
+
+    ![](./media/image59.png)
+
+5.  With **Store** selected in the **Explorer**, select **View Entity Type details**.
+
+    ![](./media/image60.png)
+
+6.  On the **Configure** tab, notice that **Store** already has properties. They are inherited from **Location**, but their **Data source** is **Unbound**.
+
+    ![](./media/image61.png)
+
+7.  Select **Manage property bindings \> Add binding and properties**.
+
+    ![](./media/image62.png)
+
+8.  Select **Add**.
+
+    ![](./media/image63.png)
+
+9.  Expand **IQ_Lakehouse**, select **dimlocations**, and then select **Select table**.
+
+    ![](./media/image64.png)
+
+10. Select **Entity type properties**, verify that each property has a source column, and then select **Create**.
+
+    ![](./media/image65.png)
+
+11. When **Entity type updated successfully** appears, select **Cancel**.
+
+    ![](./media/image66.png)
+
+    **Note:** **Store** and **Distribution Center** both use the **dimlocations** table. The **LocationType** column (STORE or DC) tells them apart. You document this in the entity descriptions in Exercise 4.
+
+## Task 4: Create the remaining entity types
+
+Create the following entity types with the same steps. For each one, bind the listed table and keep all the source columns as properties.
+
+| **Entity type name**    | **Inherits from** | **Data source table**                     |
+|-------------------------|-------------------|-------------------------------------------|
+| Distribution Center     | Location          | IQ_Lakehouse \> dimlocations              |
+| Product                 |                   | IQ_Lakehouse \> dimproducts               |
+| Frozen Product          | Product           | IQ_Lakehouse \> dimproducts               |
+| Perishable Product      | Product           | IQ_Lakehouse \> dimproducts               |
+| Inventory               |                   | IQ_Lakehouse \> fact_inventory_positions  |
+| Supplier                |                   | IQ_Lakehouse \> dimsuppliers              |
+| Shipment                |                   | IQ_Lakehouse \> factshipments             |
+| Refrigeration Unit      |                   | IQ_Lakehouse \> dim_refrigeration_units   |
+| Refrigeration Telemetry |                   | TelemetryDataEH \> RefrigerationTelemetry |
+
+The following steps show the first few as examples.
+
+1.  **Distribution Center:** Select **Home \> + Add entity type**. Enter +++Distribution Center+++, expand **Additional configuration**, select **Location** as the parent, and select **Add Entity Type**.
+
+    ![](./media/image67.png)
+
+    ![](./media/image68.png)
+
+2.  Select **...** next to **Distribution Center \> Bind data**, select **Add**, select **IQ_Lakehouse \> dimlocations**, and select **Select table**.
+
+    ![](./media/image69.png)
+
+    ![](./media/image70.png)
+
+    ![](./media/image71.png)
+
+3.  Select **Entity type properties \> Create**, and when **Entity type updated successfully** appears, select **Cancel**. The **Configure** page shows the bound properties.
+
+    ![](./media/image72.png)
+
+    ![](./media/image73.png)
+
+    ![](./media/image74.png)
+
+4.  **Product:** Select **Home \> + Add entity type**, enter +++Product+++, and select **Add Entity Type**.
+
+    ![](./media/image75.png)
+
+    **Note:** Use **Product** (or a plural, *Products*) as written here. Avoid entity type names that are reserved words in GQL, the graph query language, such as **ORDER**.
+
+5.  Select **... \> Bind data \> Add**, select **IQ_Lakehouse \> dimproducts**, select **Select table**, then **Entity type properties \> Create**, and then **Cancel**.
+
+    ![](./media/image76.png)
+
+    ![](./media/image77.png)
+
+    ![](./media/image78.png)
+
+6.  **Frozen Product:** Select **Home \> + Add entity type**, enter +++Frozen Product+++, set **Product** as the parent, and select **Add Entity Type**. Bind it to **IQ_Lakehouse \> dimproducts** in the same way.
+
+    ![](./media/image79.png)
+
+    ![](./media/image80.png)
+
+7.  Create **Perishable Product** (parent **Product**), **Inventory**, **Supplier**, **Shipment**, and **Refrigeration Unit** in the same way, using the tables in the table above.
+
+8.  **Refrigeration Telemetry:** Select **Home \> + Add entity type**, enter +++Refrigeration Telemetry+++, and select **Add Entity Type**.
+
+    ![](./media/image81.png)
+
+9.  Select **... \> Bind data \> Add**. In the **OneLake catalog**, expand **TelemetryDataEH \> TelemetryDataEH** (KQL database), select the **RefrigerationTelemetry** table, and select **Select table**.
+
+    ![](./media/image82.png)
+
+    **Note:** This entity type uses the **eventhouse** table, not a lakehouse table, as its data source.
+
+10. Select **Entity type properties**, review the properties (**TelemetryId**, **UnitId**, **Timestamp**, **TemperatureC**, **HumidityPct**, **DoorOpen**, and more), select **Create**, and then **Cancel**.
+
+    ![](./media/image83.png)
+
+11. **Checkpoint:** Select **Home**. The **Explorer** lists 11 entity types: **Location**, **Store**, **Distribution Center**, **Product**, **Frozen Product**, **Perishable Product**, **Inventory**, **Supplier**, **Shipment**, **Refrigeration Unit**, and **Refrigeration Telemetry**.
+
+    ![](./media/image84.png)
+
+## Task 5: Add the Sale entity type with the Ontology agent
+
+The **Ontology agent** can also *build* the ontology. In this task, you use it to create a **Sale** entity type bound to the **SalesReport** semantic model.
+
+1.  On the ribbon, select **Ontology agent**. The agent opens in a pane on the right, in **Plan** mode.
+
+    ![](./media/image85.png)
+
+    **Note:** In **Plan** mode, the agent can query and explore the ontology and propose changes, but it doesn't change anything. In **Act** mode, it applies changes.
+
+2.  In the **Say something** box, enter the following prompt and select **Send**:
+
+    +++Create a new entity type called Sale, bound to data in the Sales table from the SalesReport semantic model inside this workspace.+++
+
+    ![](./media/image86.png)
+
+3.  The agent creates a plan for the new entity type. Review the **Enrichment added** summary.
+
+    ![](./media/image87.png)
+
+4.  Switch the toggle to **Act**, enter +++Apply the entity type plan+++, and then select **Send**.
+
+    ![](./media/image88.png)
+
+5.  Wait while the agent generates the ontology changes.
+
+    ![](./media/image89.png)
+
+6.  The agent adds the **Sale** entity type to the canvas and reports the result.
+
+    ![](./media/image90.png)
+
+    **Note:** The agent may report that the apply was *partial* because of conflicts with other draft definitions. As long as **Sale exists now**, you can continue.
+
+7.  Select **Sale** in the **Explorer**, and then select **View Entity Type details**.
+
+    ![](./media/image91.png)
+
+8.  Verify that the properties (**Channel**, **CostAmount**, **NetSalesAmount**, **ProductId**, **SaleId**, and more) are bound to the **Sales** table of the semantic model.
+
+    ![](./media/image92.png)
+
+9.  Scroll down to **Metrics** and verify that two metrics, **Gross Margin %** and **Net Sales**, were added from the DAX measures of the semantic model.
+
+    ![](./media/image93.png)
+
+# Exercise 3: Create relationship types
+
+A **relationship type** connects an origin entity type to a target entity type. In this lab, you link them by properties: the **origin property** and the **target property** must hold the same values.
+
+## Task 1: Create Store operates Refrigeration Unit
+
+1.  On the canvas, select **...** next to an entity type and select **Add relationship type** (or select **Add relationship** on the ribbon).
+
+    ![](./media/image94.png)
+
+2.  Enter the following details, and then select **Create**:
+
+    - **Relationship type name**: +++operates+++
+
+    - **Origin entity type**: **Store**
+
+    - **Target entity type**: **Refrigeration Unit**
+
+    ![](./media/image95.png)
+
+3.  The relationship appears on the canvas between **Store** and **Refrigeration Unit**.
+
+    ![](./media/image96.png)
+
+4.  Select the **operates** relationship to open its configuration.
+
+    ![](./media/image97.png)
+
+5.  The page has three sections: the **Origin entity type** (Store), the **Relationship** (operates), and the **Target entity type** (Refrigeration Unit). Leave **Use mapping table?** set to **Off**.
+
+    ![](./media/image98.png)
+
+6.  Under the origin entity type, in **Property**, select **LocationId**. Under the target entity type, in **Property**, select **StoreId**. Select **Save**.
+
+    ![](./media/image99.png)
+
+    **Note:** These settings mean that **LocationId** on a Store matches **StoreId** on a Refrigeration Unit.
+
+7.  When **Successfully updated the relationship type** appears, select **Cancel**.
+
+    ![](./media/image100.png)
+
+8.  The **Configure** page of **Store** shows the new relationship in the **Relationships** section.
+
+    ![](./media/image101.png)
+
+## Task 2: Create the remaining relationship types
+
+1.  Select **Home**, and then select **Add relationship**.
+
+    ![](./media/image102.png)
+
+2.  Create **deliversTo**: origin **Shipment**, target **Store**, and select **Create**.
+
+    ![](./media/image103.png)
+
+    ![](./media/image104.png)
+
+3.  Select the **deliversTo** relationship, set the origin **Property** to **ToStoreId** and the target **Property** to **LocationId**, select **Save**, and then **Cancel**.
+
+    ![](./media/image105.png)
+
+4.  Create the remaining relationship types in the same way:
+
+| **Relationship type name** | **Origin entity type (Property)** | **Target entity type (Property)** |
+|----------------------------|-----------------------------------|-----------------------------------|
+| operates                   | Store (LocationId)                | Refrigeration Unit (StoreId)      |
+| deliversTo                 | Shipment (ToStoreId)              | Store (LocationId)                |
+| occursAt                   | Sale (StoreId)                    | Store (LocationId)                |
+| stockedAt                  | Inventory (StoreId)               | Store (LocationId)                |
+| originatesAt               | Shipment (FromLocationId)         | Distribution Center (LocationId)  |
+| forProduct                 | Sale (ProductId)                  | Product (ProductId)               |
+| stockedAt                  | Product (ProductId)               | Inventory (ProductId)             |
+| suppliedBy                 | Product (SupplierId)              | Supplier (SupplierId)             |
+| contains                   | Shipment (ProductId)              | Product (ProductId)               |
+| hasTelemetryReading        | Refrigeration Unit (UnitId)       | Refrigeration Telemetry (UnitId)  |
+
+5.  **Checkpoint:** Select **Home**. The canvas shows the relationships connecting the entity types.
+
+    ![](./media/image106.png)
+
+    **Important:** Select the correct properties. If the origin and target properties hold different values, the relationship is created but finds no matches.
+
+# Exercise 4: Enrich the ontology
+
+Metadata and rules give AI agents the business context they need to interpret the data correctly. In this exercise, you add descriptions to entity types, properties, and relationship types, and you define business rules.
+
+## Task 1: Add entity type metadata
+
+1.  Select **Store** in the **Explorer**, and then select **View Entity Type details**.
+
+    ![](./media/image107.png)
+
+2.  Scroll to **Entity metadata**. In **Description**, enter the following text, and then select **Update**:
+
+    +++Filtered locations binding where LocationType = STORE; priorityDefinition=Tier 1 stores require same-day response.+++
+
+    ![](./media/image108.png)
+
+3.  Verify the description, and then select **Home**.
+
+    ![](./media/image109.png)
+
+4.  Add descriptions to the following entity types in the same way (select the entity type, select **View Entity Type details**, enter the **Description**, and select **Update**):
+
+| **Entity type**     | **Description**                                               |
+|---------------------|---------------------------------------------------------------|
+| Distribution Center | +++Filtered locations binding where LocationType = DC.+++     |
+| Frozen Product      | +++Filtered items binding where StorageClass = FROZEN.+++     |
+| Perishable Product  | +++Filtered items binding where StorageClass = PERISHABLE.+++ |
+
+    ![](./media/image110.png)
+
+    ![](./media/image111.png)
+
+    ![](./media/image112.png)
+
+    ![](./media/image113.png)
+
+    ![](./media/image114.png)
+
+5.  Open **Inventory**. Under **Additional metadata**, select **+** and add the following key-value pairs, and then select **Update**:
+
+    - **On-Shelf Availability %**: +++On-shelf availability percentage is calculated by dividing the total ShelfAvailableUnits by the total ShelfCapacityUnits. If total ShelfCapacityUnits is zero, the result is blank to avoid division by zero.+++
+
+    - **Low On-Shelf Availability**: +++On-Shelf Availability % less than 95+++
+
+    ![](./media/image115.png)
+
+6.  Open **Sale**. Review the **Description** and **Synonyms** that were added from the semantic model. No changes are needed.
+
+    ![](./media/image116.png)
+
+## Task 2: Add property metadata
+
+1.  In the **Explorer**, select **...** next to **Product**, and then select **Bind data**.
+
+    ![](./media/image117.png)
+
+2.  Select **Entity type properties**.
+
+    ![](./media/image118.png)
+
+3.  In the **ProductId** row, select **Metadata**.
+
+    ![](./media/image119.png)
+
+4.  In **Description**, enter +++Enterprise product identifier; not a supplier SKU or UPC.+++ and select **Update**.
+
+    ![](./media/image120.png)
+
+5.  Select **Save**, and when **Entity type updated successfully** appears, select **Cancel**.
+
+    ![](./media/image121.png)
+
+    ![](./media/image122.png)
+
+6.  Repeat for **Refrigeration Telemetry**: in the **TemperatureC** row, select **Metadata**, enter +++Temperature in Celsius+++, select **Update**, and then **Save**.
+
+    ![](./media/image123.png)
+
+    ![](./media/image124.png)
+
+    ![](./media/image125.png)
+
+7.  Repeat for **Inventory**: in the **InventoryStatus** row, select **Metadata**, enter +++0 is AT_RISK and 1 is HEALTHY.+++, select **Update**, and then **Save**.
+
+    ![](./media/image126.png)
+
+    ![](./media/image127.png)
+
+## Task 3: Add relationship metadata
+
+1.  Select **Home**, select **Store**, and on the canvas select the **operates** relationship.
+
+    ![](./media/image128.png)
+
+    ![](./media/image129.png)
+
+2.  In the **Metadata** section, select **Edit**.
+
+    ![](./media/image130.png)
+
+3.  In **Description**, enter +++Identifies the refrigeration equipment operating in a store.+++ and select **Update**.
+
+    ![](./media/image131.png)
+
+4.  Select **Save**, and when **Successfully updated the relationship type** appears, select **Cancel**.
+
+    ![](./media/image132.png)
+
+    ![](./media/image133.png)
+
+5.  Add descriptions to the other relationship types in the same way:
+
+| **Relationship**                                                    | **Description**                                                                                         |
+|---------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|
+| deliversTo (Shipment \> Store)                                      | Identifies the store receiving the shipment.                                                            |
+| occursAt (Sale \> Store)                                            | Identifies where the sale occurred.                                                                     |
+| stockedAt (Inventory \> Store)                                      | Represents an active store assortment and its current inventory position, not merely a historical sale. |
+| originatesAt (Shipment \> Distribution Center)                      | Identifies the distribution center sending the shipment.                                                |
+| forProduct (Sale \> Product)                                        | Identifies the item sold.                                                                               |
+| stockedAt (Product \> Inventory)                                    | The item is part of the store's active assortment and has a current inventory position there.           |
+| suppliedBy (Product \> Supplier)                                    | Identifies the supplier responsible for the items.                                                      |
+| contains (Shipment \> Product)                                      | Identifies the item being replenished.                                                                  |
+| hasTelemetryReading (Refrigeration Unit \> Refrigeration Telemetry) | Identified sensor telemetry readings for refrigeration units.                                           |
+
+## Task 4: Add business rules
+
+**Rules** describe in natural language what must, must not, or should be true in the business. Words that match entity types are linked to the ontology.
+
+1.  Select **Home**, and in the **Explorer** select **Rules**.
+
+    ![](./media/image134.png)
+
+2.  Select **+ Create rule**.
+
+    ![](./media/image135.png)
+
+3.  Enter +++Cold-chain exception+++ as the **Rule name**, and select **Create**.
+
+    ![](./media/image136.png)
+
+4.  In **Rule definition**, enter the following text. Under **Linked ontology concepts**, select **Add concept** and add **Frozen Product** and **Refrigeration Unit**. Select **Save**.
+
+    +++A frozen product has a cold-chain exception when the temperature of the refrigeration unit storing it remains above the product's maximum storage temperature for more than 20 minutes.+++
+
+    ![](./media/image137.png)
+
+5.  When **Rule saved** appears, select **Cancel**.
+
+    ![](./media/image138.png)
+
+6.  Select **New rule**, enter +++Inventory at risk+++, and select **Create**.
+
+    ![](./media/image139.png)
+
+    ![](./media/image140.png)
+
+7.  Enter the definition +++A store inventory position is at risk when projected on-hand inventory falls below safety stock before the next scheduled delivery+++, link **Store** and **Inventory**, select **Save**, and then **Cancel**.
+
+    ![](./media/image141.png)
+
+8.  Select **New rule**, enter +++Late replenishment+++, and select **Create**.
+
+    ![](./media/image142.png)
+
+9.  Enter the definition +++A replenishment shipment is late when its estimated arrival is more than four hours after its scheduled arrival.+++, link **Shipment**, select **Save**, and then **Cancel**.
+
+    ![](./media/image143.png)
+
+10. Verify that the **Business rules** list shows the three rules.
+
+    ![](./media/image144.png)
+
+# Exercise 5: Explore the ontology
+
+## Task 1: Explore the canvas views and entity instances
+
+1.  Select **Home** and select **Product**. On the top right of the canvas, select **Full ontology** to see all entity types and relationships.
+
+    ![](./media/image145.png)
+
+2.  Select **Lineage** to see the inheritance structure: **Product** has two derived types, **Frozen Product** and **Perishable Product**.
+
+    ![](./media/image146.png)
+
+3.  Select **Relationship** to see only the relationships of the selected entity type.
+
+    ![](./media/image147.png)
+
+4.  With **Product** selected, select **View Entity Type details**.
+
+    ![](./media/image148.png)
+
+5.  Select the **Instances** tab. The list shows the product records populated from the **dimproducts** table.
+
+    ![](./media/image149.png)
+
+## Task 2: Define entity type keys
+
+An **entity type key** uniquely identifies each record of an entity type. All the entity types in the graph need a key.
+
+1.  Select **Location** and select **View Entity Type details**.
+
+    ![](./media/image150.png)
+
+2.  Next to **Entity type key**, select **Define entity type key**.
+
+    ![](./media/image151.png)
+
+3.  Select **LocationId**, and then select **Save**.
+
+    ![](./media/image152.png)
+
+4.  Verify that the **Entity type key** shows **LocationId**.
+
+    ![](./media/image153.png)
+
+5.  Repeat for each of the other entity types. For example, for **Store**, select **LocationId**.
+
+    ![](./media/image154.png)
+
+| **Entity type**                             | **Key**                          |
+|---------------------------------------------|----------------------------------|
+| Location, Store, Distribution Center        | LocationId                       |
+| Product, Frozen Product, Perishable Product | ProductId                        |
+| Inventory                                   | the inventory position ID column |
+| Supplier                                    | SupplierId                       |
+| Shipment                                    | the shipment ID column           |
+| Refrigeration Unit                          | UnitId                           |
+
+- **Note:** Skip **Sale** and **Refrigeration Telemetry**; they aren't included in the graph in this lab.
+
+## Task 3: Materialize the graph
+
+> [!IMPORTANT]
+> Materializing the entire ontology can take more than two hours to complete. This is a temporary issue. To avoid extended processing times, materialize only the required components.
+
+1.  Select **Home**, and then select **Manage graph** on the ribbon.
+
+    ![](./media/image155.png)
+
+2.  On the **Configure Graph** page, **Use the entire Ontology** is set to **Yes**. Review the entities.
+
+    ![](./media/image156.png)
+
+3.  Verify that all entity types are selected except **Sale** and **Refrigeration_Telemetry** (shown in gray in the preview), and then select **Continue**.
+
+    ![](./media/image157.png)
+
+    ![](./media/image158.png)
+
+4.  On the **Projection summary** page, select **Materialize**.
+
+    ![](./media/image159.png)
+
+5.  A notification **Creating graph model** appears. Wait until the graph model is created. This can take a few minutes.
+
+    ![](./media/image160.png)
+
+    ![](./media/image161.png)
+
+    **Important:** Materializing the **entire** ontology can take **more than one hour**. To finish the lab in time, build the graph from only **three entity types**, as described in the next step. A smaller graph is created in a few minutes and is enough for the exploration in this lab.
+
+1.  Set **Use the entire Ontology** to **No**. In the **Entities** list, select only these three entity types and clear all the others: **Store**, **Product**, and **Shipment**. Verify that only these three are highlighted in blue in the **Preview**, and then select **Continue**.
+
+    ![](./media/image162.png)
+
+    **Note:** The screenshot shows the selection being made. Make sure that **Shipment** is selected, because the next task uses the relationships between **Shipment**, **Store**, and **Product**. Relationships are included only when both of their entity types are selected.
+
+    **Tip:** If you have more time, you can keep **Use the entire Ontology** set to **Yes** to materialize all entity types except **Sale** and **Refrigeration_Telemetry** (shown in gray). Expect this to take more than an hour.
+
+## Task 4: Explore the graph
+
+1.  On the ribbon, select **Explore graph**. This button is available after the graph is materialized.
+
+    ![](./media/image163.png)
+
+2.  The graph queryset opens. On the right side, select the puzzle piece icon to expand the **Components** pane.
+
+    ![](./media/image164.png)
+
+    ![](./media/image165.png)
+
+3.  The **Components** pane lists the **Nodes** and **Edges** available in the graph.
+
+    ![](./media/image166.png)
+
+4.  Under **Nodes**, select **Store**, **Product**, and **Shipment**. Under **Edges**, select **Shipment_Store** and **Shipment_Product**. The nodes and edges are added to the canvas.
+
+    ![](./media/image167.png)
+
+5.  On the ribbon, select **Path query** and confirm **Switch** when prompted. Enter the following details to find the paths within two hops between the Seattle store and the supplier Cascade Fresh Products, and then select **Run**:
+
+    - **Start node**: **Store**
+
+    - **End node**: **Supplier**
+
+    - **Filter start node**: **City** = +++Seattle+++
+
+    - **Filter end node**: **SupplierName** = +++Cascade Fresh Products+++
+
+    - **Max hops**: **2**
+
+    ![](./media/image168.png)
+
+6.  Review the result in the query canvas and the **Results** pane.
+
+    ![](./media/image169.png)
+
+# Exercise 6: Ask questions with the Ontology agent
+
+The **Ontology agent (preview)** is an AI-powered Copilot that helps you build and use ontologies in natural language. It reasons over the ontology, including its metadata and rules, and queries the bound data sources to answer questions.
+
+## Task 1: Ask questions in natural language
+
+1.  Select **Home**, and on the ribbon select **Ontology agent**.
+
+    ![](./media/image170.png)
+
+2.  The agent opens in **Plan** mode in a pane on the right.
+
+    ![](./media/image171.png)
+
+3.  Enter +++Which frozen products are stocked at Tier 1 stores in the West?+++ and select **Send**.
+
+    ![](./media/image172.png)
+
+4.  The agent reasons for a short time and then answers from your ontology. Expand **Reasoning** to see how it reached the answer.
+
+    ![](./media/image173.png)
+
+    ![](./media/image174.png)
+
+5.  Enter +++Which of those inventory positions are below safety stock?+++ and select **Send**.
+
+    ![](./media/image175.png)
+
+6.  Review the answer, which lists the inventory positions with their on-hand quantity, safety stock, and shortfall.
+
+    ![](./media/image176.png)
+
+7.  (Optional) Explore the ontology further with these questions, or ask your own:
+
+    - +++Which affected stores had a qualifying refrigeration-temperature exception?+++
+
+    - +++What inbound shipments are expected for the affected products and stores?+++
+
+    - +++What is the on-shelf availability of frozen products for each store?+++
+
+    - +++Which of these stores have low on-shelf availability?+++
+
+    - +++Which of these stores have declining gross margin?+++
+
+## Task 2: Answer the scenario question
+
+1.  Enter the main question of the Lakeshore Retail scenario and select **Send**:
+
+    +++Which high-priority stores in the West have frozen products below safety stock, a recent refrigeration-temperature exception, and on-shelf availability below target? For each store, show the next inbound shipment and its expected arrival.+++
+
+    ![](./media/image177.png)
+
+2.  Review the answer. The agent combines inventory, refrigeration telemetry, store, and shipment data through the ontology, applies the business rules and metadata (for example, the on-shelf availability target), and lists the qualifying stores with their next inbound shipment.
+
+    ![](./media/image178.png)
+
+    ![](./media/image179.png)
+
+    **Note:** Answers can differ between runs, because the agent decides how to interpret terms such as *recent* and *target*. The agent states its assumptions in the answer. Check important answers against the source data.
+
+# Exercise 7: Prepare the environment
+
+## Task 1: Verify Node.js and create the lab folder
+
+6.  If Node.js isn't installed, install the **LTS** version (20 or later) from +++https://nodejs.org+++.
+
+7.  In the Windows search box, type +++Visual Studio Code+++, and then select **Visual Studio Code**.
+
+    ![](./media/image180.png)
+
+8.  In Visual Studio Code, select the **More Actions (...)** menu, select **Terminal**, and then select **New Terminal**.
+
+    ![](./media/image181.png)
+
+9.  Run the following commands to check the versions:
+
+    +++node --version+++
+
+    +++npm --version+++
+
+10. Verify that the Node.js version is **v20.x** or later.
+
+11. Create the lab folder and go to it:
+
+    +++mkdir C:\LabFiles\FabricApps+++
+
+    +++cd C:\LabFiles\FabricApps+++
+
+    ![](./media/image182.png)
+
+    **Note:** Keep this terminal open. You use it in Exercise 3.
+
+## Task 2: Create a Fabric App item
+
+12. In the workspace, select **+ New item**.
+
+    ![](./media/image183.png)
+
+13. In the **New item** pane, enter +++app+++ in the search box, and then select **App (preview)**.
+
+    ![](./media/image184.png)
+
+    **Note:** If **App (preview)** isn't listed, ask your administrator to enable the **Fabric apps (preview)** tenant setting, and then wait a few minutes.
+
+14. In the **New App** dialog, enter +++To do_App+++ as the **Name**, keep your workspace as the **Location**, and select **Create**.
+
+    ![](./media/image185.png)
+
+15. The App item opens and deploys its template. Wait until the deployment finishes. This takes a few minutes.
+
+    ![](./media/image186.png)
+
+16. On the **Overview** page, under **Getting started**, find step **2 Set up your project**. Select the **Copy** icon to copy the scaffold command, and save it in Notepad.
+
+    ![](./media/image187.png)
+
+17. Review the other steps: **Edit the app** (**cd \<your-project-directory\>** and **npm run dev**) and **Publish your changes** (**npx rayfin up**). You run these commands in the next exercises.
+
+    ![](./media/image188.png)
+
+    **Important:** Use the command exactly as copied from **your** portal. It contains your app name, the template name, and your workspace name, for example: **npm create @microsoft/rayfin@latest -- "To do_App" --template blankapp --workspace "Rayfin-Fabric-Todoapp56478"**.
+
+# Exercise 3: Scaffold and explore the project
+
+## Task 1: Scaffold the project
+
+18. In the VS Code terminal, make sure you are in **C:\LabFiles\FabricApps**, and then paste and run the command you copied from the portal.
+
+    ![](./media/image189.png)
+
+19. If npm asks **Need to install the following packages: @microsoft/create-rayfin ... Ok to proceed? (y)**, type **y** and press **Enter**.
+
+    ![](./media/image190.png)
+
+20. If a browser opens, sign in with your lab account. Wait until the CLI shows **Project created successfully!**
+
+    ![](./media/image191.png)
+
+21. Go to the project folder and install the dependencies:
+
+    +++cd to-do-app+++
+
+    +++npm install+++
+
+    ![](./media/image192.png)
+
+    **Note:** Warnings about moderate vulnerabilities or install scripts are expected for this sample. You don't need to run **npm audit fix**.
+
+22. In VS Code, select **File \> Open Folder**, open **C:\LabFiles\FabricApps\to-do-app**, and review the project in the **Explorer**.
+
+    ![](./media/image193.png)
+
+23. Select **More Actions (...) \> Terminal \> New Terminal** to open a terminal in the **to-do-app** folder.
+
+    ![](./media/image194.png)
+
+24. If prompted **Do you trust the authors of the files in this folder?**, select **Trust Folder & Continue**.
+
+    ![](./media/image195.png)
+
+    **Note:** Run all the remaining commands in this terminal, from the **to-do-app** folder.
+
+## Task 2: Understand the project layout
+
+```text
+to-do-app/
+├── .agents/                 # example kits for AI agents (reference only)
+├── packages/
+│   ├── data/src/index.ts    # data schema registration (empty at start)
+│   ├── shared/src/index.ts  # UniversalAppSchema record contracts
+│   └── frontend/src/        # React app: Welcome.tsx, hooks/, lib/
+├── rayfin/
+│   ├── rayfin.yml           # backend configuration
+│   ├── .env                 # deployment values (do not share)
+│   └── .deployments.json    # deployment history
+├── scripts/
+└── package.json
+```
+
+| **File**                                   | **What it does**                                                                                                             |
+|--------------------------------------------|------------------------------------------------------------------------------------------------------------------------------|
+| rayfin/rayfin.yml                          | Configures the services. **data** starts with **enabled: false**; **auth** uses Microsoft Entra (**fabric: enabled: true**). |
+| packages/data/src/index.ts                 | Exports **schema = \[\]**. Every entity must be registered here.                                                             |
+| packages/shared/src/index.ts               | Defines **UniversalAppSchema**, which types **client.data.\<Entity\>** in the frontend.                                      |
+| packages/frontend/src/Welcome.tsx          | The starter page ("Your app is taking shape"). You replace it in Exercise 7.                                                 |
+| packages/frontend/src/lib/rayfin-client.ts | Exports **getRayfinClient()**, which returns the typed data client.                                                          |
+| .agents/skills/data-modeling/kit/          | Reference examples (Item.ts, schema.ts). Read them, but don't edit them.                                                     |
+
+**Note:** Both **packages/data/src** and **packages/shared/src** contain a file named **index.ts**. Before you edit either one, check the **breadcrumb** at the top of the VS Code editor to make sure you have the right file open.
+
+# Exercise 4: Deploy the starter app
+
+*Estimated time: 10 minutes*
+
+25. Sign in to Fabric from the CLI (skip this step if you already signed in while scaffolding):
+
+    +++npx rayfin login+++
+
+    ![](./media/image196.png)
+
+26. In the browser, select your lab account.
+
+    ![](./media/image197.png)
+
+27. Verify that the terminal shows **Signed in successfully**.
+
+    ![](./media/image198.png)
+
+28. Preview the deployment without changing anything:
+
+    +++npx rayfin up --dry-run+++
+
+    ![](./media/image199.png)
+
+29. Review the **Planned operations**, for example **Create or reuse Rayfin item "to-do-app" (AppBackend)** and **POST runtime settings (auth=true, data=false)**.
+
+30. Deploy the starter app:
+
+    +++npx rayfin up+++
+
+31. Wait until the terminal shows **Project "to-do-app" is now deployed to Fabric!** and **Your app is live at: https://\<your-app\>.webapp.fabricapps.net**. Copy the URL to Notepad.
+
+    ![](./media/image200.png)
+
+32. Check the deployment status:
+
+    +++npx rayfin up status+++
+
+    ![](./media/image201.png)
+
+33. Open **rayfin/.env**. It now contains values such as **RAYFIN_PUBLIC_ITEM_ID** and **RAYFIN_PUBLIC_WORKSPACE_ID**, which shows that the deployment worked.
+
+34. Select the hosting URL in the terminal (**Ctrl + click**). If VS Code asks **Do you want Code to open the external website?**, select **Open**.
+
+    ![](./media/image202.png)
+
+35. On the **Sign in to continue** page, select **Sign in** and sign in with your lab account.
+
+    ![](./media/image203.png)
+
+36. Verify that the starter page **Your app is taking shape** appears.
+
+    ![](./media/image204.png)
+
+    **Note:** The hosting URL is also added to **rayfin/rayfin.yml** under **allowedRedirectUris** (it ends in **.webapp.fabricapps.net**).
+
+# Exercise 5: Run the app locally
+
+*Estimated time: 5 minutes*
+
+37. Start the development server:
+
+    +++npm run dev+++
+
+    ![](./media/image205.png)
+
+38. Hold **Ctrl** and select **http://localhost:5173/** in the terminal. Sign in if prompted.
+
+    ![](./media/image206.png)
+
+39. Verify that the starter Welcome page appears.
+
+    ![](./media/image207.png)
+
+40. In the terminal, press **Ctrl + C** to stop the server. If asked **Terminate batch job (Y/N)?**, type **Y**.
+
+    **Note:** You can ignore the **DeprecationWarning** and the **\[vite:react-swc\] We recommend switching...** messages. They are harmless.
+
+# Exercise 6: Add the Todo data model
+
+*Estimated time: 25 minutes*
+
+To add data to a Rayfin app, you enable the data service, declare the entity as a decorated TypeScript class, export it, add it to **UniversalAppSchema**, and register it in **schema**. Every entity also needs explicit access control.
+
+## Task 1: Enable the data service in rayfin.yml
+
+41. In the **Explorer**, open **rayfin \> rayfin.yml**.
+
+42. Change the **data:** block so that it reads exactly like this. Set **enabled** to **true** and **add** the line **dialect: mssql**:
+
+    ```yaml
+      data:
+        enabled: true
+        dialect: mssql
+        path: packages/data
+        buildCommand: npm run build
     ```
-    --Create a clone of the dbo.dimension_city table.
-     CREATE TABLE [dbo].[dimension_city1] AS CLONE OF [dbo].[dimension_city];
 
-     --Create a clone of the dbo.fact_sale table.
-     CREATE TABLE [dbo].[fact_sale1] AS CLONE OF [dbo].[fact_sale];
+    ![](./media/image208.png)
+
+43. Check the indentation: **data:** must line up with **auth:** and **staticHosting:** (two spaces in), and the four lines under it are indented by four spaces. Use spaces, not tabs.
+
+44. Save the file (**Ctrl + S**).
+
+    For reference, the complete file should look like this. Your hosting URL and any values that the CLI added will be different:
+
+    ```yaml
+    id: to-do-app
+    name: To do_App
+    version: 1.0.0
+    services:
+      auth:
+        enabled: true
+        fabric:
+          enabled: true
+          externalEntraExchange: true
+        password:
+          enabled: false
+        allowedRedirectUris:
+          - http://localhost:5173
+          - http://127.0.0.1:5173
+          - https://<your-app>.webapp.fabricapps.net
+      data:
+        enabled: true
+        dialect: mssql
+        path: packages/data
+        buildCommand: npm run build
+      staticHosting:
+        enabled: true
+        path: packages/frontend
+        folder: dist
+        buildCommand: npm run build:fabric
+        indexDocument: index.html
+        assetAccess: protected
+        embedded:
+          only: false
+      storage:
+        enabled: false
+      functions:
+        enabled: false
     ```
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image29.png)
+    **Important:** Without **dialect: mssql**, the deployment fails with **Dialect is required when Data module is enabled**. If **data:** is indented too far, it fails with **Map keys must be unique**.
 
-1. To execute the query, on the query designer ribbon, select **Run**.
+## Task 2: Create the Todo entity
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image30.png)
+45. In the **Explorer**, expand **packages \> data**, right-click **src**, select **New File...**, and name the file +++Todo.ts+++.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image31.png)
+    ![](./media/image209.png)
 
-1. In the query editor, paste the following code. The CURRENT_TIMESTAMP T-SQL function returns the current UTC timestamp as a **datetime**. Select **Run** to execute the query.
+    ![](./media/image210.png)
 
-    `SELECT CURRENT_TIMESTAMP;`
+46. Paste the following code and save the file:
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image32.png)
+    ```typescript
+    import { entity, role, uuid, text, boolean, date } from '@microsoft/rayfin-core';
 
-1. To create a table clone as of a *past point in time*, in the query editor, paste the following code **to replace the existing statements**. The code creates a clone of the dimension_city table and the fact_sale table at a certain point in time. Run the query.
-
-    ```
-    --Create a clone of the dbo.dimension_city table at a specific point in time.   
-    CREATE TABLE [dbo].[dimension_city2] AS CLONE OF [dbo].[dimension_city] AT '2025-01-01T10:00:00.000';
-
-     --Create a clone of the dbo.fact_sale table at a specific point in time.
-    CREATE TABLE [dbo].[fact_sale2] AS CLONE OF [dbo].[fact_sale] AT '2025-01-01T10:00:00.000';
-    ```
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image33.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image34.png)
-
-1. Rename the query as +++Clone Tables+++.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image35.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image36.png)
-
-
-### Task 2: Clone a table across schemas within the same warehouse
-
-In this task, learn how to clone a table across schemas within the same warehouse.
-
-1. To create a new query, on the **Home** ribbon, select **New SQL query**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image37.png)
-
-1. In the query editor, paste the following code. The code creates a schema and then creates clones of the **fact_sale** and **dimension_city** tables in the new schema. Run the query.
-
-    ```
-    --Create a new schema within the warehouse named dbo1.
-     CREATE SCHEMA dbo1;
-     GO
-
-     --Create a clone of dbo.fact_sale table in the dbo1 schema.
-     CREATE TABLE [dbo1].[fact_sale1] AS CLONE OF [dbo].[fact_sale];
-
-     --Create a clone of dbo.dimension_city table in the dbo1 schema.
-     CREATE TABLE [dbo1].[dimension_city1] AS CLONE OF [dbo].[dimension_city];
+    /**
+     * A to-do item. Each signed-in user sees only their own items.
+     */
+    @entity()
+    @role('authenticated', '*', {
+      policy: (claims, item) => claims.sub.eq(item.owner_id),
+    })
+    export class Todo {
+      @uuid() id!: string;
+      @text({ min: 1, max: 200 }) title!: string;
+      @text({ optional: true, max: 2000 }) notes?: string;
+      @boolean({ default: false }) done!: boolean;
+      @date() createdAt!: Date;
+      @text({ max: 200 }) owner_id!: string;
+    }
     ```
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image38.png)
+    ![](./media/image211.png)
 
-1. When execution completes, preview the data loaded into the **dimension_city1** table in the **dbo1** schema.
+    **Note:** The screenshot shows an earlier version of the class. Use the code above.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image39.png)
+47. Review what each part does:
 
-1. To create table clones as of a *previous point in time*, in the query editor, paste the following code **to replace the existing statements**. The code creates a clone of the **dimension_city** table and the **fact_sale** table at certain points in time in the new schema. Run the query.
+| **Part**                                 | **Meaning**                                                                                                        |
+|------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
+| @entity()                                | Turns the class into a database table                                                                              |
+| @role('authenticated', '\*', { policy }) | Only signed-in users can access the table, and only rows where **owner_id** matches their user ID (**claims.sub**) |
+| max on every @text                       | Required. Without it, the column becomes NVARCHAR(MAX) and the API fails with **Internal server error**.           |
+| { optional: true }                       | Makes the column nullable. The TypeScript **?** on its own doesn't.                                                |
 
-    ```
-    --Create a clone of the dbo.dimension_city table in the dbo1 schema.
-    CREATE TABLE [dbo1].[dimension_city2] AS CLONE OF [dbo].[dimension_city] AT '2025-01-01T10:00:00.000';
+## Task 3: Register the entity in the data package
 
-    --Create a clone of the dbo.fact_sale table in the dbo1 schema.
-    CREATE TABLE [dbo1].[fact_sale2] AS CLONE OF [dbo].[fact_sale] AT '2025-01-01T10:00:00.000';
-    ```
+48. Open **packages \> data \> src \> index.ts**. Check that the breadcrumb shows **packages \> data \> src \> index.ts**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image40.png)
+49. Replace the whole file with the following code and save it:
 
-1. When execution completes, preview the data loaded into the **fact_sale2** table in the **dbo1** schema.
+    ```typescript
+    //----------------------------------------------------------------------
+    // <copyright company="Microsoft Corporation">
+    //   Copyright (c) Microsoft Corporation. All rights reserved.
+    //   Licensed under the MIT license.
+    // </copyright>
+    //----------------------------------------------------------------------
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image41.png)
+    /**
+     * The app's Rayfin data schema registration.
+     */
+    import { Todo } from './Todo.js';
 
-1. Rename the query as +++Clone Tables Across Schemas+++.
+    export type { UniversalAppSchema } from '@rayfin-app/shared';
+    export { Todo };
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image42.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image43.png)
-
-
-## Exercise 4: Transform data using a stored procedure
-
-### Task 1: Create a stored procedure
-
-In this task, learn how to create a stored procedure to transform data in a warehouse table.
-
-1. On the **WideWorldImporters** page, go to the **Home** tab, select **SQL** from the dropdown, and click on **New SQL query**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image44.png)
-
-1. In the query editor, paste the following code. The code drops the stored procedure (if it exists), and it then creates a stored procedure named +++populate_aggregate_sale_by_city+++. The stored procedure logic creates a table named **aggregate_sale_by_date_city **and inserts data into it with a group-by query that joins the **fact_sale** and **dimension_city** tables.
-
-    ```
-    --Drop the stored procedure if it already exists.
-     DROP PROCEDURE IF EXISTS [dbo].[populate_aggregate_sale_by_city];
-     GO
-
-     --Create the populate_aggregate_sale_by_city stored procedure.
-     CREATE PROCEDURE [dbo].[populate_aggregate_sale_by_city]
-     AS
-     BEGIN
-         --Drop the aggregate table if it already exists.
-         DROP TABLE IF EXISTS [dbo].[aggregate_sale_by_date_city];
-         --Create the aggregate table.
-         CREATE TABLE [dbo].[aggregate_sale_by_date_city]
-         (
-            [Date] [DATETIME2](6),
-            [City] [VARCHAR](8000),
-            [StateProvince] [VARCHAR](8000),
-            [SalesTerritory] [VARCHAR](8000),
-            [SumOfTotalExcludingTax] [DECIMAL](38,2),
-            [SumOfTaxAmount] [DECIMAL](38,6),
-            [SumOfTotalIncludingTax] [DECIMAL](38,6),
-            [SumOfProfit] [DECIMAL](38,2)
-         );
-
-         --Load aggregated data into the table.
-         INSERT INTO [dbo].[aggregate_sale_by_date_city]
-         SELECT
-            FS.[InvoiceDateKey] AS [Date], 
-            DC.[City], 
-            DC.[StateProvince], 
-            DC.[SalesTerritory], 
-            SUM(FS.[TotalExcludingTax]) AS [SumOfTotalExcludingTax], 
-            SUM(FS.[TaxAmount]) AS [SumOfTaxAmount], 
-            SUM(FS.[TotalIncludingTax]) AS [SumOfTotalIncludingTax], 
-            SUM(FS.[Profit]) AS [SumOfProfit]
-         FROM [dbo].[fact_sale] AS FS
-         INNER JOIN [dbo].[dimension_city] AS DC
-            ON FS.[CityKey] = DC.[CityKey]
-         GROUP BY
-            FS.[InvoiceDateKey],
-            DC.[City], 
-            DC.[StateProvince], 
-            DC.[SalesTerritory]
-         ORDER BY 
-            FS.[InvoiceDateKey], 
-            DC.[StateProvince], 
-            DC.[City];
-     END;
+    export const schema = [Todo];
     ```
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image45.png)
+    ![](./media/image212.png)
 
-1. To execute the query, on the query designer ribbon, select **Run**
+    **Note:** Keep the **.js** extension in **./Todo.js**, even though the file is named **Todo.ts**. The project uses ES modules and needs it.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image46.png)
+## Task 4: Add the record contract to the shared package
 
-1. When execution completes, rename the query as `Create Aggregate Procedure`.
+50. Expand **packages \> shared \> src** and open **index.ts**. Check that the breadcrumb shows **packages \> shared \> src \> index.ts**.
 
-    ![A screenshot of a computer Description automatically generated](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image47.png)
+51. Replace the whole file with the following code and save it:
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image48.png)
+    ```typescript
+    /**
+     * Entity map shared by the data registration package and typed browser client.
+     *
+     * Every entity registered in `packages/data/src/index.ts` (the `schema` array)
+     * must have a matching record contract here, so the frontend client
+     * (`(await getRayfinClient()).data.Todo`) is fully typed.
+     */
 
-1. In the **Explorer** pane, from inside the **Stored Procedures** folder for the **dbo** schema, verify that the **aggregate_sale_by_date_city** stored procedure exists.
+    /**
+     * Record contract for the Todo entity.
+     * Keep these fields in step with `packages/data/src/Todo.ts`.
+     */
+    export interface TodoRecord {
+      id: string;
+      title: string;
+      notes?: string;
+      done: boolean;
+      createdAt: Date;
+      owner_id: string;
+    }
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image49.png)
-
-
-### Task 2: Run the stored procedure
-
-In this task, learn how to execute the stored procedure to transform data in a warehouse table.
-
-1. On the **WideWorldImporters** page, go to the **Home** tab, select **SQL** from the dropdown, and click on **New SQL query**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image50.png)
-
-1. In the query editor, paste the following code. The code executes the **populate_aggregate_sale_by_city** stored procedure. Run the query.
-
-    ```
-    --Execute the stored procedure to create and load aggregated data.
-     EXEC [dbo].[populate_aggregate_sale_by_city];
-    ```
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image51.png)
-
-1. When execution completes, rename the query as +++Run Aggregate Procedure+++.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image52.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image53.png)
-
-1. To preview the aggregated data, in the **Explorer** pane, select the **aggregate_sale_by_date_city** table.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image54.png)
-
-    >[!Note] If the table doesn't appear, select the ellipsis (...) for the **Tables** folder, and then select **Refresh**.
-
-
-##  Exercise 5: Time travel using T-SQL at statement level
-
-### Task 1: Work with time travel queries
-
-In this task, learn how to create a view of the top 10 customers by sales. You will use the view in the next task to run time-travel queries.
-
-1. On the **WideWorldImporters** page, go to the **Home** tab, select **SQL** from the dropdown, and click on **New SQL query**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image55.png)
-
-1. In the query editor, paste the following code. The code creates a view named Top10Customers. The view uses a query to retrieve the top 10 customers based on sales. Select **Run** to execute the query.
-
-    ```
-    --Create the Top10Customers view.
-    CREATE VIEW [dbo].[Top10Customers]
-    AS
-    SELECT TOP(10)
-        FS.[CustomerKey],
-        DC.[Customer],
-        SUM(FS.[TotalIncludingTax]) AS [TotalSalesAmount]
-    FROM
-        [dbo].[dimension_customer] AS DC
-        INNER JOIN [dbo].[fact_sale] AS FS
-            ON DC.[CustomerKey] = FS.[CustomerKey]
-    GROUP BY
-        FS.[CustomerKey],
-        DC.[Customer]
-    ORDER BY
-        [TotalSalesAmount] DESC;
+    /**
+     * Map of entity name -> record type used by the Rayfin client.
+     */
+    export type UniversalAppSchema = {
+      Todo: TodoRecord;
+    };
     ```
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image56.png)
+    ![](./media/image213.png)
 
-1. When execution completes, rename the query as +++Create Top 10 Customer View+++.
+52. Select **File \> Save All**. No editor tab should show a white dot (an unsaved change).
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image57.png)
+## Task 5: Build the packages
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image58.png)
+53. Run the following commands:
 
-1. In the **Explorer**, verify that you can see the newly created view **Top10CustomersView** by expanding the **View** node under **dbo** schema.
+    +++npm run build -w @rayfin-app/shared+++
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image59.png)
+    +++npm run build -w @rayfin-app/data+++
 
-1. Create another new query, similar to Step 1. From the **Home** tab of the ribbon, select **New SQL query**.
+    ![](./media/image214.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image60.png)
+54. Verify that both commands finish with **tsc -b** and no errors. A **dist** folder appears in each package.
 
-1. In the query editor, paste the following code. The code updates the **TotalIncludingTax** value for a single fact row to deliberately inflate its total sales. It also retrieves the current timestamp.
+    ![](./media/image215.png)
 
-    ```
-    --Update the TotalIncludingTax for a single fact row to deliberately inflate its total sales.
-     UPDATE [dbo].[fact_sale]
-     SET [TotalIncludingTax] = 200000000
-     WHERE [SaleKey] = 22632918; --For customer 'Tailspin Toys (Muir, MI)'
-     GO
+## Task 6: Deploy the Todo table to Fabric
 
-     --Retrieve the current (UTC) timestamp.
-     SELECT CURRENT_TIMESTAMP;
-    ```
+55. Preview the deployment:
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image61.png)
+    +++npx rayfin up --dry-run+++
 
-1. Copy the timestamp value returned to your clipboard.
+    ![](./media/image216.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image62.png)
+56. Verify that the planned operations include **POST runtime settings (auth=true, data=true)** and **Generate and apply DAB configuration**.
 
-    >[!Note] Currently, you can only use the Coordinated Universal Time (UTC) time zone for time travel.
+57. Deploy:
 
-1. When execution completes, rename the query as +++Time Travel+++.
+    +++npx rayfin up+++
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image63.png)
+58. Confirm the deployment:
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image64.png)
+    +++npx rayfin up status+++
 
-1. Paste the following code in the query editor and replace the timestamp value with the current timestamp value obtained from the prior step. The timestamp syntax format is **YYYY-MM-DDTHH:MM:SS\[.FFF\].**
+    **Note:** DAB is Data API builder. Rayfin uses it to generate the data API for your entities.
 
-1. Remove the trailing zeroes, for example: **2026-07-27T06:20:55.823**.
+# Exercise 7: Build the to-do screen
 
-1. To retrieve the top 10 customers *as of now*, in a new query editor, paste the following statement. The code retrieves the top 10 customers by using the FOR TIMESTAMP AS OF query hint.
+*Estimated time: 20 minutes*
 
-1. Replace YOUR_TIMESTAMP with the timestamp you copied to the clipboard.
+In this exercise, you replace the starter Welcome page with a task tracker that lists, adds, completes, and deletes to-do items. The new component keeps the name **Welcome**, so the rest of the app (**App.tsx**, **Root.tsx**) works without changes.
 
-    ```
-    --Retrieve the top 10 customers as of now.
-     SELECT *
-     FROM [dbo].[Top10Customers]
-     OPTION (FOR TIMESTAMP AS OF 'YOUR_TIMESTAMP');
-    ```
+## Task 1: Back up the starter page
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image65.png)
+59. In the terminal, run:
 
-1. Rename the query as +++Time Travel Now+++
+    +++Copy-Item packages\frontend\src\Welcome.tsx packages\frontend\Welcome.backup.tsx+++
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image66.png)
+    ![](./media/image217.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image67.png)
+## Task 2: Replace Welcome.tsx
+
+60. Open **packages \> frontend \> src \> Welcome.tsx**.
 
-1. Notice that the second top **CustomerKey value** is **49** for Tailspin Toys (Muir, MI).
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image68.png)
-
-1. Modify the timestamp value to an earlier time *by **subtracting one minute*** from the timestamp
-
-1. Run the query again, and notice that the second **top CustomerKey value is 381** for **Wingtip Toys (Sarversville, PA).**
-
-
-## Exercise 6: Create a query with the visual query builder in a Warehouse
-
-### Task 1: Use the visual query builder
-
-In this task, learn how to create a query with the visual query builder.
-
-1. On the **Home** ribbon, open the **New SQL query** dropdown list, and then select **New visual query**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image69.png)
-
-1. From the **Explorer** pane, from the dbo schema **Tables** folder, drag the **fact_sale** table to the visual query canvas.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image70.png)
-
-1. Navigate to query design pane **transformations ribbon** and limit the dataset size by clicking on **Reduce rows** dropdown, then click on **Keep top rows** as shown in the below image.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image71.png)
-
-1. In the **Keep top rows** dialog box, enter +++10000+++ and Select **OK**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image72.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image73.png)
-
-1. From the **Explorer** pane, from the dbo schema **Tables** folder, drag the **dimension_city** table to the visual query canvas.
-
-1. Right-click on **dimension_city** and select **Insert into canvas**
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image74.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image75.png)
-
-1. From the transformations ribbon, select the dropdown beside **Combine** and select **Merge queries as new** as shown in the below image.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image76.png)
-
-1. On the **Merge** settings page enter the following details.
-
-    - In the **Left table for merge** dropdown, choose **dimension_city**
-    - In the **Right table for merge** dropdown, choose **fact_sale** (use
-    horizontal and vertical scroll bar)
-
-    - Select the **CityKey** field in the **dimension_city** table by
-    selecting on the column name in the header row to indicate the join column.
-
-    - Select the **CityKey** field in the **fact_sale** table by selecting
-    on the column name in the header row to indicate the join column.
-
-    - In the **Join kind** diagram selection, choose **Inner** and click on
-    the **Ok** button.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image77.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image78.png)
-
-
-1. With the **Merge** step selected, select the **Expand** button beside **fact_sale** on the header of the data grid as shown in the below image, then select the columns **TaxAmount, Profit, TotalIncludingTax** and select **Ok.**
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image79.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image80.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image81.png)
-
-1. In the **transformations ribbon,** click on the dropdown beside **Transform**, then select **Group by**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image82.png)
-
-1. On the **Group by** settings page, enter the following details.
-
-    - Select **Advanced** radio button.
-    - Under **Group by** select the following:
-
-
-    1. **Country**
-
-    1. **StateProvince**
-
-    1. **City**
-
-        - In the **New column
-    name,** enter +++SumOfTaxAmount+++ in **Operation** column field, select **Sum**, then under **Column** field, select **TaxAmount.** Click on **Add aggregation** to add more aggregate column and operation.
-
-        - In the **New column
-    name,** enter +++SumOfProfit+++ in **Operation** column field, select **Sum**, then under **Column** field, select **Profit**. Click on **Add aggregation** to add more aggregate column and operation.
-
-        - In the **New column name**,
-    enter +++SumOfTotalIncludingTax+++ in **Operation** column field, select **Sum**, then under **Column** field, **TotalIncludingTax.**
-
-        - Click on the **OK** button
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image83.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image84.png)
-
-
-1. In the explorer, navigate to **Queries** and right-click on **Visual query 1** under **Queries**. Then, select **Rename**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image85.png)
-
-1. Type +++Sales Summary+++ to change the name of the query. Press **Enter** on the keyboard or select anywhere outside the tab to save the change.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image86.png)
-
-1. Click on the **Refresh** icon below the **Home** tab.
-
-    ![A screenshot of a computer Description automatically generated](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image87.png)
-
-
-## Exercise 7: Analyze data with a notebook
-
-### Task 1: Create a T-SQL notebook
-
-In this task, learn how to create a T-SQL notebook.
-
-1. On the **Home** ribbon, open the **New SQL query** dropdown list, and then select **New SQL query in notebook**
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image88.png)
-
-1. In the **Explorer** pane, select **Warehouses** to reveal the objects of the **Wide World Importers** warehouse.
-
-1. To generate a SQL template to explore data, to the right of the **dimension_city** table, select **the ellipsis (...),** and then select **SELECT TOP 100**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image89.png)
-
-1. To run the T-SQL code in this cell, select the **Run cell** button for the code cell.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image90.png)
-
-1. Review the query result in the results pane.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image91.png)
-
-
-### Task 2: Create a lakehouse shortcut and analyze data with a notebook
-
-In this task, learn how to create a lakehouse shortcut and analyze data with a notebook.
-
-1. From the left menu, select **Warehouse_Fabric65897@lab.LabInstance.Id** workspace icon and then select workspace name.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image92.png)
-
-1. Select **+ New Item** to display the full list of available item types.
-
-1. From the list, in the **Store data** section, select the **Lakehouse** item type.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image93.png)
-
-1. When provisioning is complete, the lakehouse enter +++Shortcut_Exercise+++ as the lakehouse name and unselect the lakehouses schemas. Select **Create**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image94.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image95.png)
-
-1. When the new lakehouse opens, in the landing page, select the **New shortcut** option.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image96.png)
-
-1. In the **New shortcut** window, select the **Microsoft OneLake** option.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image97.png)
-
-1. In the **Select a data source type** window, select the **Wide World Importers **warehouse, and then select **Next**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image98.png)
-
-1. Click on Connect
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image99.png)
-
-1. In the **OneLake object** browser, expand **Tables**, expand the **dbo **schema, and then select the checkbox for the **dimension_customer** table. Select **Next**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image100.png)
-
-1. Select **Create**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image101.png)
-
-1. In the **Explorer** pane, select the **dimension_customer** table to preview the data, and then review the data retrieved from the dimension_customer table in the warehouse.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image102.png)
-
-1. On the **dimension_customer** table page, click **Analyze data with**, select **Notebook**, and then choose **New notebook** to create a new Spark notebook for data analysis
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image103.png)
-
-1. In the **Explorer** pane, select **Lakehouses**.
-
-1. Drag the **dimension_customer** table to the open notebook cell.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image104.png)
-
-1. Notice the **PySpark** query that was added to the notebook cell. This query retrieves the first **1,000 rows** from the **Shortcut_Exercise.dimension_customer** shortcut. This notebook experience is similar to Visual Studio Code Jupyter notebook experience. You can also open the notebook in VS Code.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image105.png)
-
-1. On the **Home** ribbon, select the **Run all** button.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image106.png)
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image107.png)
-
-
-## Exercise 8: Create cross-warehouse queries with the SQL query editor
-
-### Task 1: Add multiple warehouses to the Explorer
-
-In this task, learn about how you can easily create and execute T-SQL queries with the SQL query editor across multiple warehouse, including joining together data from a SQL Endpoint and a Warehouse in Microsoft Fabric.
-
-1. From **Notebook2** page, navigate and click on **WideWorldImporters** Workspace on the left-sided navigation menu.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image108.png)
-
-1. In the **Explorer** pane, select **+ Warehouses**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image109.png)
-
-1. In the **OneLake catalog** window, select the **Shortcut_Exercise** SQL analytics endpoint. Select **Confirm**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image110.png)
-
-1. In the **Explorer** pane, notice that the **Shortcut_Exercise** SQL analytics endpoint is available.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image111.png)
-
-
-### Task 2: Run the cross-warehouse query
-
-In this task, learn how to run the cross-warehouse query. Specifically, you will run a query that joins the Wide World Importers warehouse to the Shortcut_Exercise SQL analytics endpoint.
-
->[!Note] A cross-database query uses three-part naming of *database.schema.table* to reference objects.
-
-1. From the **Home** tab of the ribbon, select **New SQL query**.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image112.png)
-
-1. In the query editor, paste the following code. The code retrieves an aggregate of quantity sold by stock item, description, and customer.
-
-    ```
-    --Retrieve an aggregate of quantity sold by stock item, description, and customer.
-    SELECT
-        Sales.StockItemKey,
-        Sales.Description,
-        c.Customer,
-        SUM(CAST(Sales.Quantity AS int)) AS SoldQuantity
-    FROM
-        [dbo].[fact_sale] AS Sales
-        INNER JOIN [Shortcut_Exercise].[dbo].[dimension_customer] AS c
-            ON Sales.CustomerKey = c.CustomerKey
-    GROUP BY
-        Sales.StockItemKey,
-        Sales.Description,
-        c.Customer;
+61. Select everything (**Ctrl + A**), paste the following code, and save the file:
+
+    ```tsx
+    import { useEffect, useState } from 'react';
+    import { getRayfinClient } from './lib/rayfin-client';
+    import { useAuth } from './hooks/auth.context';
+
+    type Todo = {
+      id: string;
+      title: string;
+      notes?: string;
+      done: boolean;
+      createdAt: string | Date;
+      owner_id: string;
+    };
+
+    /** Reads the signed-in user's id from the session. */
+    function getUserId(session: any): string | undefined {
+      return (
+        session?.user?.id ??
+        session?.user?.sub ??
+        session?.claims?.sub ??
+        session?.sub ??
+        session?.userId
+      );
+    }
+
+    function toList(result: any): Todo[] {
+      if (Array.isArray(result)) return result;
+      return result?.items ?? result?.data ?? [];
+    }
+
+    export function Welcome() {
+      const { session } = useAuth() as any;
+      const userId = getUserId(session);
+
+      const [todos, setTodos] = useState<Todo[]>([]);
+      const [title, setTitle] = useState('');
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState<string | null>(null);
+
+      async function loadTodos() {
+        try {
+          setLoading(true);
+          setError(null);
+          const client: any = await getRayfinClient();
+          const result = await client.data.Todo
+            .select(['id', 'title', 'notes', 'done', 'createdAt', 'owner_id'])
+            .orderBy({ createdAt: 'desc' })
+            .execute();
+          setTodos(toList(result));
+        } catch (e: any) {
+          console.error('Load failed', e);
+          setError(e?.message ?? 'Could not load to-do items.');
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      useEffect(() => {
+        loadTodos();
+      }, []);
+
+      async function addTodo(e: React.FormEvent) {
+        e.preventDefault();
+        const text = title.trim();
+        if (!text) return;
+        if (!userId) {
+          console.log('Session object:', session);
+          setError('Signed-in user id not found. Open F12 > Console and check the "Session object".');
+          return;
+        }
+        try {
+          const client: any = await getRayfinClient();
+          await client.data.Todo.create({
+            title: text,
+            done: false,
+            createdAt: new Date(),
+            owner_id: userId,
+          });
+          setTitle('');
+          await loadTodos();
+        } catch (e: any) {
+          console.error('Create failed', e);
+          setError(e?.message ?? 'Could not add the item.');
+        }
+      }
+
+      async function toggleDone(todo: Todo) {
+        try {
+          const client: any = await getRayfinClient();
+          await client.data.Todo.update({ id: todo.id }, { done: !todo.done });
+          await loadTodos();
+        } catch (e: any) {
+          console.error('Update failed', e);
+          setError(e?.message ?? 'Could not update the item.');
+        }
+      }
+
+      async function deleteTodo(todo: Todo) {
+        try {
+          const client: any = await getRayfinClient();
+          await client.data.Todo.delete({ id: todo.id });
+          await loadTodos();
+        } catch (e: any) {
+          console.error('Delete failed', e);
+          setError(e?.message ?? 'Could not delete the item.');
+        }
+      }
+
+      const remaining = todos.filter((t) => !t.done).length;
+
+      return (
+        <main style={styles.page}>
+          <section style={styles.card}>
+            <h1 style={styles.h1}>Zava Training Team Tracker</h1>
+            <p style={styles.sub}>
+              Zava Training Team &middot; {remaining} of {todos.length} open
+            </p>
+
+            <form onSubmit={addTodo} style={styles.form}>
+              <input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="What needs to be done?"
+                maxLength={200}
+                style={styles.input}
+              />
+              <button type="submit" style={styles.addBtn}>Add</button>
+            </form>
+
+            {error && <div style={styles.error}>{error}</div>}
+
+            {loading ? (
+              <p style={styles.muted}>Loading...</p>
+            ) : todos.length === 0 ? (
+              <p style={styles.muted}>No items yet. Add your first task above.</p>
+            ) : (
+              <ul style={styles.list}>
+                {todos.map((t) => (
+                  <li key={t.id} style={styles.item}>
+                    <label style={styles.label}>
+                      <input type="checkbox" checked={t.done} onChange={() => toggleDone(t)} />
+                      <span style={t.done ? styles.doneText : undefined}>{t.title}</span>
+                    </label>
+                    <button onClick={() => deleteTodo(t)} style={styles.delBtn}>Delete</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </main>
+      );
+    }
+
+    export default Welcome;
+
+    const styles: Record<string, React.CSSProperties> = {
+      page: { minHeight: '100vh', display: 'flex', justifyContent: 'center', padding: '48px 16px', background: '#f5f7fa', fontFamily: 'Segoe UI, sans-serif' },
+      card: { width: '100%', maxWidth: 560, background: '#fff', borderRadius: 12, padding: 28, boxShadow: '0 2px 12px rgba(0,0,0,0.08)', height: 'fit-content' },
+      h1: { margin: 0, fontSize: 26, color: '#0b5394' },
+      sub: { marginTop: 6, color: '#666' },
+      form: { display: 'flex', gap: 8, margin: '20px 0' },
+      input: { flex: 1, padding: '10px 12px', fontSize: 15, border: '1px solid #ccc', borderRadius: 8 },
+      addBtn: { padding: '10px 18px', background: '#0b5394', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer' },
+      error: { background: '#fdecea', color: '#a00', padding: 10, borderRadius: 8, marginBottom: 12 },
+      muted: { color: '#888' },
+      list: { listStyle: 'none', padding: 0, margin: 0 },
+      item: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 4px', borderBottom: '1px solid #eee' },
+      label: { display: 'flex', gap: 10, alignItems: 'center', cursor: 'pointer' },
+      doneText: { textDecoration: 'line-through', color: '#999' },
+      delBtn: { background: 'transparent', border: '1px solid #ddd', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', color: '#a00' },
+    };
     ```
 
-1. **Run** the query, and review the query result.
+    ![](./media/image218.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image113.png)
+62. Review how the code works:
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image114.png)
+| **Code**                                | **Purpose**                                                                                                  |
+|-----------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| getRayfinClient()                       | Returns the typed Rayfin client. **client.data.Todo** is your table.                                         |
+| useAuth()                               | Provides the signed-in session. The user ID is saved in **owner_id**, so the access policy allows the write. |
+| .select(\[...\]).orderBy(...).execute() | Reads the user's tasks, newest first                                                                         |
+| .create({...})                          | Adds a task                                                                                                  |
+| .update({ id }, { done })               | Marks a task as done or not done                                                                             |
+| .delete({ id })                         | Deletes a task                                                                                               |
 
-1. Rename the query for reference. Right-click on **SQL query** in the **Explorer** and select **Rename**.
+    **Tip:** If **useAuth** is underlined in red, find where the hook is exported by running +++Select-String -Path packages\frontend\src\hooks\\\*.ts, packages\frontend\src\hooks\\\*.tsx -Pattern "^export"+++. Then change line 3 to import it from that file, for example **./hooks/use-auth**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image115.png)
+## Task 3: Test the app locally
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image116.png)
+63. Run +++npm run dev+++ and open **http://localhost:5173**.
 
-1. In the **Rename** dialog box, under the **Name** field, enter +++Cross-warehouse query+++, then click on the **Rename** button.
+    ![](./media/image219.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image117.png)
+64. Verify that the page shows **Zava Training Team Tracker** with the message **No items yet. Add your first task above.** If no red error box appears, the app is connected to the Todo table.
 
+    ![](./media/image220.png)
 
-## Exercise 9: Create a Direct Lake semantic model and Power BI report
+65. Enter +++Complete Fabric Apps lab setup+++ and select **Add**.
 
-### Task 1: Create a semantic model
+    ![](./media/image221.png)
 
-In this task, learn how to create a Direct Lake semantic model based the Wide World Importers warehouse.
+66. Add +++Review Rayfin project structure+++.
 
-1. In the **WideWorldImportes** page, under the **Home** tab, select the **New semantic model**.
+    ![](./media/image222.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image118.png)
+67. Select the check box next to **Complete Fabric Apps lab setup**.
 
-1. In the **New semantic model** window, in the **Direct Lake semantic model name** box, enter +++Sales Model+++
+    ![](./media/image223.png)
 
-1. Expand the dbo schema, expand the **Tables** folder, and then check the **dimension_city** and **fact_sale** tables. Select **Confirm**.
+68. Verify that the task is crossed out and the counter shows **1 of 2 open**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image119.png)
+    ![](./media/image224.png)
 
-1. From the left navigation select *+++Warehouse_Fabric@lab.LabInstance.Id+++*, as shown in the image below
+69. Press **F5** to reload the page. The tasks are still there, because they are stored in Fabric.
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image120.png)
+70. In the terminal, press **Ctrl + C** to stop the server.
 
-1. To open the semantic model, return to the workspace landing page, and then select the **Sales Model** semantic model.
+# Exercise 8: Publish and verify in Fabric
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image121.png)
+## Task 1: Publish the app
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image122.png)
+71. Publish the frontend and the backend:
 
-1. On the **Sales Model** page, to edit **Manage Relationships**, change the mode from **Viewing** to **Editing**
+    +++npx rayfin up+++
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image123.png)
+72. Verify that the output ends with **Your app is live at: https://\<your-app\>.webapp.fabricapps.net**.
 
-1. To create a relationship, in the model designer, on the **Home** ribbon, select **Manage relationships**.
+    ![](./media/image225.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image124.png)
+73. Open the hosting URL in the browser and sign in with your lab account if prompted. Verify that **Zava Training Team Tracker** appears and that the tasks you created locally are listed.
 
-1. In the **Manage relationship** window, select **+ New relationship**.
+    ![](./media/image226.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image125.png)
+    ![](./media/image227.png)
 
-1. In the **New relationship window**, complete the following steps to create the relationship:
+    **Note:** The local app and the hosted app use the same Fabric backend, so they show the same data.
 
-    - In the **From table** dropdown list, select
-    the **dimension_city** table.
+74. Add +++Publish app to Fabric workspace+++ and select **Add**. The counter shows **2 of 3 open**.
 
-    - In the **To table** dropdown list, select the **fact_sale** table.
-    - In the **Cardinality** dropdown list, select **One to many (1:\*)**.
-    - In the **Cross-filter direction** dropdown list, select **Single**.
-    - Check the **Assume referential integrity** box.
-    - Select **Save**.
+    ![](./media/image228.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image126.png)
+    ![](./media/image229.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image127.png)
+## Task 2: Verify the app in the Fabric portal
 
+75. In the Fabric portal, open your workspace **Rayfin-Fabric-Todoapp\<number\>**. Notice the **to-do-app** App item and its **SQL database** and **SQL analytics endpoint**, which were created by **npx rayfin up**. Select **to-do-app**.
 
-1. In the **Manage relationship** window, select **Close**.
+    ![](./media/image230.png)
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image128.png)
+    **Note:** The workspace also contains the **To do_App** item that you created in the portal in Exercise 2. The CLI deploys the project to its own item, **to-do-app**.
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image129.png)
+76. The app opens inside Fabric with your tasks.
 
+    ![](./media/image231.png)
 
-### Task2: Create a Power BI report
+77. Select the check box next to **Review Rayfin project structure**.
 
-In this task, learn how to create a Power BI report based on the semantic model you created in the  task.
+    ![](./media/image232.png)
 
-1. On the **File** ribbon, select **Create new report**.
+78. Select **Delete** next to **Complete Fabric Apps lab setup**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image130.png)
+    ![](./media/image233.png)
 
-1. In the report designer, complete the following steps to create a column chart visual:
+79. Enter +++Explore the app+++ and select **Add**.
 
-    - In the **Data** pane, expand the **fact_sale** table, and then check
-    the Profit field.
+    ![](./media/image234.png)
 
-    - In the **Data** pane, expand the dimension_city table, and then check
-    the SalesTerritory field.
+80. Verify the result: three tasks, with the counter showing **2 of 3 open**.
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image131.png)
+    ![](./media/image235.png)
 
+81. In the Fabric portal, select the *Rayfin-Fabric-TodoappXXXXX* workspace from the navigation pane.
 
-1. In the **Visualizations** pane, select the **Azure Map** visual.
+    ![](./media/image236.png)
 
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image132.png)
+82. Select the ... option under the workspace name and select **Workspace settings**.
 
-1. In the **Data** pane, from inside the dimension_city table, drag the StateProvince fields to the **Location** well in the **Visualizations** pane.
+    ![](./media/image237.png)
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image133.png)
+83. Navigate to the bottom of the General tab and select **Remove this workspace**.
 
-1. In the **Data** pane, from inside the fact_sale table, check the Profit field to add it to the map visual **Size** well.
+    ![](./media/image238.png)
 
-1. In the **Visualizations** pane, select the **Table** visual.
+    ![](./media/image239.png)
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image134.png)
+    ![](./media/image240.png)
 
-1. In the **Data** pane, check the following fields:
+## Useful deploy commands
 
-    - SalesTerritory from the dimension_city table
-    - StateProvince from the dimension_city table
-    - Profit from the fact_sale table
-    - TotalExcludingTax from the fact_sale table
+| **Command**                    | **Purpose**                                         |
+|--------------------------------|-----------------------------------------------------|
+| npx rayfin up                  | Deploy everything: settings, database, and frontend |
+| npx rayfin up --dry-run        | Preview the changes without applying them           |
+| npx rayfin up db apply         | Apply schema changes only                           |
+| npx rayfin up staticapp deploy | Deploy the frontend only                            |
+| npx rayfin up status           | Show the deployment state                           |
+| npx rayfin login               | Sign in again (fixes 401 and 403 errors)            |
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image135.png)
+# Troubleshooting
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image136.png)
+| **Symptom**                                     | **Cause and fix**                                                                                                                    |
+|-------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------|
+| No rayfin/data folder                           | This template keeps entities in **packages/data/src**. Follow Exercise 6.                                                            |
+| Dialect is required when Data module is enabled | Add **dialect: mssql** under **services.data** in **rayfin.yml**.                                                                    |
+| Map keys must be unique at line 16 ... data:    | **data:** is indented under **auth:**. Move it back so it lines up with **auth:** (two spaces in).                                   |
+| Yellow or red underline on import { Todo }      | You edited the wrong **index.ts**. Check the breadcrumb: the shared contract belongs in **packages/shared/src/index.ts**.            |
+| White dot on an editor tab                      | The file isn't saved. Select **File \> Save All**.                                                                                   |
+| useAuth underlined in red                       | Import it from the file that exports it (see the tip in Exercise 7).                                                                 |
+| Signed-in user id not found                     | Press **F12 \> Console**, look at the logged **Session object**, and update **getUserId()** to use the field that holds the user ID. |
+| Internal server error after a successful deploy | A **@text** field is missing **max**. Add a bound and run **npx rayfin up** again.                                                   |
+| 401 or 403 from the CLI                         | Run **npx rayfin login**, and then run **npx rayfin up** again.                                                                      |
+| DeprecationWarning or react-swc message         | Harmless. You can ignore it.                                                                                                         |
+| App item missing from **New item**              | Ask the administrator to enable **Fabric apps (preview)**, and then wait a few minutes.                                              |
 
+# Clean up resources
 
-1. Verify that the completed design of the report page resembles the following image.
+84. In the Fabric portal, open the workspace, select **...** next to **to-do-app** and **To do_App**, and select **Delete**.
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image137.png)
+85. If you created the workspace only for this lab, remove it: select **Workspace settings \> General \> Remove this workspace**.
 
-1. To save the report, on the **Home** ribbon, select **File** \> **Save**.
+86. If you no longer need the local project, delete the folder **C:\LabFiles\FabricApps\to-do-app**.
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image138.png)
+# Exercise 7: Clean up resources
 
-1. In the Save your report window, in the Enter a name for your report box, enter +++Sales Analysis+++ and Select **Save**
+1.  In the left navigation bar, select your workspace **Fabric IQ Ontology\<number\>**, and then select **Workspace settings**.
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image139.png)
+    ![](./media/image241.png)
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image140.png)
+2.  On the **General** tab, scroll to **Delete workspace**, and then select **Remove this workspace**. Confirm the deletion.
 
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image141.png)
+    ![](./media/image242.png)
 
+3.  Verify the notification **Workspace deleted**.
 
-### Task 3: Clean up resources
-
-You can delete individual reports, pipelines, warehouses, and other items or remove the entire workspace. In this tutorial, you will clean up the workspace, individual reports, pipelines, warehouses, and other items you created as part of the lab.
-
-1. Select **Warehouse_FabricXX** in the navigation menu to return to the workspace item list.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image142.png)
-
-1. In the menu of the workspace header, select **Workspace settings**.
-
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image143.png)
-
-1. In the **Workspace settings** dialog box, select **General** and select the **Remove this workspace**.
-
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image144.png)
-
-1. In the **Delete workspace?** dialog box, click on the **Delete** button.
-
-    ![](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image145.png)
-
-    ![A screenshot of a computer AI-generated content may be incorrect.](https://raw.githubusercontent.com/technofocus-pte/msfbrcanlytcsrio/refs/heads/Cloud-slice/Labguide/Usecase%2005/media/image146.png)
-
+    ![](./media/image243.png)
 
 ## Summary
 
-This comprehensive lab walks through a series of tasks aimed at establishing a functional data environment in Microsoft Fabric. It starts with the creation of a workspace, essential for data operations, and ensures the trial is enabled. Subsequently, a Warehouse named WideWorldImporters is established within the Fabric environment to serve as the central repository for data storage and processing. Data ingestion into the Warehouse_FabricXX workspace is then detailed through the implementation of a Data Factory pipeline. This process involves fetching data from external sources and integrating it seamlessly into the workspace. Critical tables, dimension_city, and fact_sale, are created within the data warehouse to serve as foundational structures for data analysis. The data loading process continues with the use of T-SQL, where data from Azure Blob Storage is transferred into the specified tables. The subsequent tasks delve into the realm of data management and manipulation. Cloning tables is demonstrated, offering a valuable technique for data replication and testing purposes. Additionally, the cloning process is extended to a different schema (dbo1) within the same warehouse, showcasing a structured approach to data organization. The lab progresses to data transformation, introducing the creation of a stored procedure to efficiently aggregate sales data. It then transitions to visual query building, providing an intuitive interface for complex data queries. This is followed by an exploration of notebooks, demonstrating their utility in querying and analyzing data from the dimension_customer table. Multi-warehouse querying capabilities are then unveiled, allowing for seamless data retrieval across various warehouses within the workspace. The lab culminates in enabling Azure Maps visuals integration, enhancing geographical data representation in Power BI. Subsequently, a range of Power BI reports, including column charts, maps, and tables, are created to facilitate in-depth sales data analysis. The final task focuses on generating a report from the OneLake data hub, further emphasizing the versatility of data sources in Fabric. Finally, the lab provides insights into resource management, emphasizing the importance of cleanup procedures to maintain an efficient workspace. Collectively, these tasks present a comprehensive understanding of setting up, managing, and analyzing data within Microsoft Fabric.
+In this lab, you used **Microsoft Fabric IQ Ontology (preview)** to build a connected, business-friendly model of Lakeshore Retail's operations. You prepared a lakehouse with static data, an eventhouse with refrigeration telemetry, and a Power BI semantic model with sales data. You created the **RetailSalesOntology** with entity types and inheritance (Location \> Store and Distribution Center, Product \> Frozen and Perishable Product), bound them to all three data sources, and used the Ontology agent to add a **Sale** entity type from the semantic model. You connected the entity types with relationship types, enriched the model with entity, property, and relationship metadata and business rules, explored it through canvas views, instances, a materialized graph, and path queries, and finally used the **Ontology agent** to answer the cross-domain scenario question in natural language, without writing a single join. This shows how an ontology bridges operational and analytical data and gives people and AI agents a shared understanding of the business.
